@@ -1,7 +1,29 @@
 #include "proxy.h"
 #include <stdarg.h>
+#include <limits.h>
 
 /* ── RESP parsing ───────────────────────────────────────────────────── */
+
+/* Parse exactly the decimal digits before CRLF. Only RESP null aggregates
+ * and bulk strings may use -1; other negative values are invalid. */
+static int resp_decimal(const char *start, const char *nl, int allow_null, int *out) {
+    if (nl <= start || nl[-1] != '\r') return -1;
+    const char *end = nl - 1;
+    if (allow_null && end - start == 2 && start[0] == '-' && start[1] == '1') {
+        *out = -1;
+        return 0;
+    }
+    if (start == end) return -1;
+    int n = 0;
+    for (const char *p = start; p < end; p++) {
+        if (*p < '0' || *p > '9') return -1;
+        int digit = *p - '0';
+        if (n > (INT_MAX - digit) / 10) return -1;
+        n = n * 10 + digit;
+    }
+    *out = n;
+    return 0;
+}
 
 /*
  * Parse a RESP command header from buf[0..len-1].
@@ -18,14 +40,16 @@ int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, cons
     *keylen_out = 0;
     *argc_out = 0;
     *total_cmd_len_out = 0;
-    if (len < 4 || buf[0] != '*') return (buf[0] != '*') ? -1 : 0;
+    if (len < 1) return 0;
+    if (buf[0] != '*') return -1;
+    if (len < 4) return 0;
     const char *eol = memchr(buf + 1, '\n', len - 1);
     if (!eol) return 0;
-    int argc = atoi(buf + 1);
-    if (argc <= 0) return -1;
+    int argc;
+    if (resp_decimal(buf + 1, eol, 0, &argc) < 0 || argc <= 0) return -1;
     *argc_out = argc;
     int off = (int)(eol - buf) + 1;
-    long long total = off;
+    int total = off;
 
     for (int i = 0; i < argc; i++) {
         if (off >= len) return 0;
@@ -33,27 +57,30 @@ int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, cons
         const char *p2 = buf + off + 1;
         const char *eol2 = memchr(p2, '\n', len - off - 1);
         if (!eol2) return 0;
-        int arglen = atoi(p2);
-        if (arglen < 0) return -1;
+        int arglen;
+        if (resp_decimal(p2, eol2, 0, &arglen) < 0) return -1;
         int hdr_end = (int)(eol2 - buf) + 1;
-        total += (hdr_end - off) + arglen + 2;
+        long long arg_end = (long long)hdr_end + arglen + 2;
+        long long next_total = (long long)total + (hdr_end - off) + arglen + 2;
+        if (arg_end > INT_MAX || next_total > INT_MAX) return -1;
+        total = (int)next_total;
 
         if (i == 0) {
-            if (hdr_end + arglen + 2 > len) return 0;
+            if (arg_end > len) return 0;
             *cmdlen_out = arglen < 63 ? arglen : 63;
             memcpy(cmd, buf + hdr_end, *cmdlen_out);
             cmd[*cmdlen_out] = '\0';
-            off = hdr_end + arglen + 2;
+            off = (int)arg_end;
         } else if (i == 1) {
-            if (hdr_end + arglen + 2 > len) return 0;
+            if (arg_end > len) return 0;
             *key_out = buf + hdr_end;
             *keylen_out = arglen;
-            off = hdr_end + arglen + 2;
+            off = (int)arg_end;
         } else {
-            off = hdr_end + arglen + 2;
+            off = (int)arg_end;
         }
     }
-    *total_cmd_len_out = (int)total;
+    *total_cmd_len_out = total;
     return off;
 }
 
@@ -85,10 +112,13 @@ int resp_response_len(const char *buf, int len) {
         case '=': {
             const char *nl = memchr(buf + 1, '\n', len - 1);
             if (!nl) return 0;
-            int bl = atoi(buf + 1);
+            int bl;
+            if (resp_decimal(buf + 1, nl, 1, &bl) < 0) return -1;
             int hdr = (int)(nl - buf) + 1;
             if (bl < 0) return hdr;
-            return (len >= hdr + bl + 2) ? hdr + bl + 2 : 0;
+            long long end = (long long)hdr + bl + 2;
+            if (end > INT_MAX) return -1;
+            return (len >= end) ? (int)end : 0;
         }
         /* Array (RESP2), and set/push/map (RESP3): an element-count header line
      * followed by that many (map: *2x* that many, since each entry is a
@@ -99,10 +129,14 @@ int resp_response_len(const char *buf, int len) {
         case '%': {
             const char *nl = memchr(buf + 1, '\n', len - 1);
             if (!nl) return 0;
-            int cnt = atoi(buf + 1);
+            int cnt;
+            if (resp_decimal(buf + 1, nl, 1, &cnt) < 0) return -1;
             int off = (int)(nl - buf) + 1;
             if (cnt < 0) return off;
-            if (buf[0] == '%') cnt *= 2;
+            if (buf[0] == '%') {
+                if (cnt > INT_MAX / 2) return -1;
+                cnt *= 2;
+            }
             for (int i = 0; i < cnt; i++) {
                 if (off >= len) return 0;
                 int el = resp_response_len(buf + off, len - off);
