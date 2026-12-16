@@ -142,6 +142,12 @@ sanitizer-test:
 	$(Q)$(MAKE) --no-print-directory SANITIZER=$(or $(SANITIZER),address) $(POOL_TARGET) run-test
 	$(Q)bash tools/sanitizer-test.sh "$(CONF)" $(ARGS)
 
+# Reply nesting limits; no running cluster required.
+test-resp-depth:
+	@mkdir -p $(BUILD_DIR)/test
+	$(TEST_CC) $(TEST_CFLAGS) -Isrc -o $(BUILD_DIR)/test/test_resp_depth test/test_resp_depth.c src/resp.c
+	$(BUILD_DIR)/test/test_resp_depth
+
 clean:
 	rm -f $(POOL_TARGET) run-test
 	rm -rf $(BUILD_DIR)

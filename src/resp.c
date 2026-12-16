@@ -3,6 +3,10 @@
 
 /* ── RESP parsing ───────────────────────────────────────────────────── */
 
+/* Match libvalkey's default reply depth limit. This bounds stack use when a
+ * backend sends deeply nested RESP2 arrays or RESP3 aggregates. */
+#define RESP_MAX_NESTING_DEPTH 1024
+
 /*
  * Parse a RESP command header from buf[0..len-1].
  * Reads: *argc\r\n + arg[0] (cmd) fully + arg[1] (key) fully +
@@ -63,7 +67,7 @@ int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, cons
  * (see src/hello.c) may return any of the latter regardless of which
  * client's command produced the reply, so this function must be able to at
  * least frame them correctly even where no client ever asked for RESP3. */
-int resp_response_len(const char *buf, int len) {
+static int resp_response_len_depth(const char *buf, int len, int depth) {
     if (len < 1) return 0;
     switch (buf[0]) {
         /* Line-terminated scalars carrying no separate length field: simple
@@ -97,6 +101,7 @@ int resp_response_len(const char *buf, int len) {
         case '~':
         case '>':
         case '%': {
+            if (depth >= RESP_MAX_NESTING_DEPTH) return -1;
             const char *nl = memchr(buf + 1, '\n', len - 1);
             if (!nl) return 0;
             int cnt = atoi(buf + 1);
@@ -105,7 +110,7 @@ int resp_response_len(const char *buf, int len) {
             if (buf[0] == '%') cnt *= 2;
             for (int i = 0; i < cnt; i++) {
                 if (off >= len) return 0;
-                int el = resp_response_len(buf + off, len - off);
+                int el = resp_response_len_depth(buf + off, len - off, depth + 1);
                 if (el <= 0) return el;
                 off += el;
             }
@@ -113,6 +118,10 @@ int resp_response_len(const char *buf, int len) {
         }
         default: return -1;
     }
+}
+
+int resp_response_len(const char *buf, int len) {
+    return resp_response_len_depth(buf, len, 0);
 }
 
 /* ── RESP3 → RESP2 downgrade (see resp3_downgrade()/resp3_downgrade_push()
@@ -237,6 +246,7 @@ static int resp3_downgrade_elem(const char *buf, int len, int nil_array_depth, i
         case '~':
         case '>':
         case '%': {
+            if (depth >= RESP_MAX_NESTING_DEPTH) return -1;
             const char *nl = memchr(buf + 1, '\n', len - 1);
             if (!nl) return -1;
             int hdr = (int)(nl - buf) + 1;
