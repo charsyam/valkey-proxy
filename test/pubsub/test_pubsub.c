@@ -215,6 +215,64 @@ static void *psubscriber_fn(void *arg) {
 
 static void run_pubsub_semantics_tests(const char *host, int port, int *pass, int *fail);
 
+/* More than the old 4096-entry aggregation limit; verify that sorting
+ * preserves every distinct channel in the original result. */
+static void test_pubsub_channels_many(const char *host, int port, int *pass, int *fail) {
+    enum { CHANNELS = 4100, BATCH = 100 };
+    int sub = proxy_connect(host, port);
+    int query = proxy_connect(host, port);
+    int ok = sub >= 0 && query >= 0;
+    struct timeval timeout = {.tv_sec = 30};
+    if (sub >= 0) setsockopt(sub, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    if (query >= 0) setsockopt(query, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+    for (int start = 0; ok && start < CHANNELS; start += BATCH) {
+        const char *args[BATCH + 1];
+        int lens[BATCH + 1];
+        char names[BATCH][32];
+        args[0] = "SUBSCRIBE";
+        lens[0] = 9;
+        for (int i = 0; i < BATCH; i++) {
+            lens[i + 1] = snprintf(names[i], sizeof(names[i]), "ps:channels:%04d", start + i);
+            args[i + 1] = names[i];
+        }
+        if (resp_send_raw(sub, BATCH + 1, args, lens) < 0) {
+            ok = 0;
+            break;
+        }
+        for (int i = 0; ok && i < BATCH; i++) {
+            char hdr[16], type[32], name[32], count[32];
+            ok = read_line(sub, hdr, sizeof(hdr)) >= 0 && !strcmp(hdr, "*3") &&
+                 resp_next_str(sub, type, sizeof(type)) && !strcmp(type, "subscribe") &&
+                 resp_next_str(sub, name, sizeof(name)) && resp_next_str(sub, count, sizeof(count));
+        }
+    }
+
+    if (ok) {
+        char hdr[32], name[32], expected[32];
+        unsigned char seen[CHANNELS] = {0};
+        ok = proxy_cmd(query, hdr, sizeof(hdr), 3, "PUBSUB", "CHANNELS", "ps:channels:*") && hdr[0] == '*';
+        int count = ok ? atoi(hdr + 1) : -1;
+        if (count != CHANNELS) ok = 0;
+        for (int i = 0; ok && i < count; i++) {
+            int index = -1;
+            if (!resp_next_str(query, name, sizeof(name)) || sscanf(name, "ps:channels:%d", &index) != 1 || index < 0 ||
+                index >= CHANNELS) {
+                ok = 0;
+                break;
+            }
+            snprintf(expected, sizeof(expected), "ps:channels:%04d", index);
+            if (strcmp(name, expected) || seen[index]) ok = 0;
+            seen[index] = 1;
+        }
+        for (int i = 0; ok && i < CHANNELS; i++)
+            if (!seen[i]) ok = 0;
+    }
+    CHECK(ok, "PUBSUB CHANNELS: all 4100 distinct channels returned", pass, fail);
+    if (query >= 0) close(query);
+    if (sub >= 0) close(sub);
+}
+
 void run_pubsub_tests(const char *host, int port, int *pass, int *fail) {
     printf("\n=== Pub/Sub Commands ===\n");
 
@@ -689,6 +747,7 @@ void run_pubsub_tests(const char *host, int port, int *pass, int *fail) {
         close(fd);
     }
 
+    test_pubsub_channels_many(host, port, pass, fail);
     run_pubsub_semantics_tests(host, port, pass, fail);
 }
 

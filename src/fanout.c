@@ -1,5 +1,6 @@
 #include "proxy.h"
 #include <sys/time.h>
+#include <limits.h>
 
 #define FANOUT_RESET_CLIENT(client)             \
     do {                                        \
@@ -2411,72 +2412,171 @@ void handle_fanout_cmd(Worker *w, ClientConn *client, const char *cmd) {
 
 /* ── PUBSUB inspect aggregation helpers ─────────────────────────────── */
 
-/* Merge channel arrays from all nodes, deduplicating by exact string match.
- * Used for PUBSUB CHANNELS where the same channel can appear on multiple nodes. */
+typedef struct {
+    const char *value;
+    int len;
+} PubsubChannel;
+
+static int pubsub_channel_name_cmp(const void *left, const void *right) {
+    const PubsubChannel *a = left, *b = right;
+    int common = a->len < b->len ? a->len : b->len;
+    int cmp = memcmp(a->value, b->value, (size_t)common);
+    if (cmp) return cmp;
+    if (a->len != b->len) return a->len < b->len ? -1 : 1;
+    return 0;
+}
+
+/* Parse a RESP array or bulk-string header with checked decimal arithmetic. */
+static int pubsub_counted_header(const char *buf, int len, char type, int *count, int *offset) {
+    if (!buf || len < 4 || buf[0] != type) return -1;
+    const char *end = memchr(buf + 1, '\n', (size_t)len - 1);
+    if (!end || end[-1] != '\r') return -1;
+    int n = 0;
+    const char *p = buf + 1;
+    if (p == end - 1) return -1;
+    for (; p < end - 1; p++) {
+        if (*p < '0' || *p > '9' || n > (INT_MAX - (*p - '0')) / 10) return -1;
+        n = n * 10 + (*p - '0');
+    }
+    *count = n;
+    *offset = (int)(end - buf) + 1;
+    return 0;
+}
+
+static int pubsub_channel_element(const char *buf, int len, const char **value, int *value_len, int *wire_len) {
+    int bytes, off;
+    if (pubsub_counted_header(buf, len, '$', &bytes, &off) < 0 || (size_t)bytes + 2 > (size_t)(len - off)) return -1;
+    if (buf[off + bytes] != '\r' || buf[off + bytes + 1] != '\n') return -1;
+    *value = buf + off;
+    *value_len = bytes;
+    *wire_len = off + bytes + 2;
+    return 0;
+}
+
+/* Merge channel arrays from all nodes, deduplicating by exact byte value.
+ * Small replies use inline storage; large replies use sorting so even
+ * deliberately colliding channel names cannot make a worker scan O(n^2). */
 static char *fanout_agg_pubsub_channels(FanoutCtx *ctx, int *out_len) {
-    /* Collect all (pointer, length) pairs from sub-responses */
-    const char *ptrs[4096];
-    int lens[4096];
-    int ntotal = 0;
+    enum { INLINE_CHANNELS = 128 };
+    static const char BAD[] = "-ERR malformed PUBSUB reply from a cluster node\r\n";
+    static const char BIG[] = "-ERR PUBSUB response too large\r\n";
+    PubsubChannel inline_channels[INLINE_CHANNELS];
+    PubsubChannel *channels = inline_channels;
+    size_t total = 0, used = 0, unique = 0, data_bytes = 0;
+    const char *error = NULL;
+    char *backend_error;
+    if (fanout_first_error(ctx, &backend_error, out_len)) return backend_error;
+
+    /* RESP array headers give an upper bound before any channel is copied. */
     for (int i = 0; i < ctx->nsubs; i++) {
         FanoutSub *s = &ctx->subs[i];
-        if (s->error || !s->rbuf || s->rbuf[0] != '*') continue;
-        const char *nl = memchr(s->rbuf + 1, '\n', s->rbuf_len - 1);
-        if (!nl) continue;
-        int cnt = atoi(s->rbuf + 1);
-        int off = (int)(nl - s->rbuf) + 1;
-        for (int j = 0; j < cnt && ntotal < 4096; j++) {
-            int el = resp_response_len(s->rbuf + off, s->rbuf_len - off);
-            if (el <= 0) break;
-            int vl = 0;
-            const char *v = resp_parse_bulk_str(s->rbuf + off, el, &vl);
-            if (v) {
-                ptrs[ntotal] = v;
-                lens[ntotal] = vl;
-                ntotal++;
+        int cnt, off;
+        if (pubsub_counted_header(s->rbuf, s->rbuf_len, '*', &cnt, &off) < 0 || cnt > (s->rbuf_len - off) / 6) {
+            error = BAD;
+            goto done;
+        }
+        if ((size_t)cnt > (size_t)INT_MAX - total) {
+            error = BIG;
+            goto done;
+        }
+        total += (size_t)cnt;
+    }
+    if (total > INLINE_CHANNELS) {
+        if (total > SIZE_MAX / sizeof(*channels)) {
+            error = BIG;
+            goto done;
+        }
+        channels = malloc(total * sizeof(*channels));
+        if (!channels) goto done;
+    }
+
+    for (int i = 0; i < ctx->nsubs; i++) {
+        FanoutSub *s = &ctx->subs[i];
+        int cnt, off;
+        if (pubsub_counted_header(s->rbuf, s->rbuf_len, '*', &cnt, &off) < 0) {
+            error = BAD;
+            goto done;
+        }
+        for (int j = 0; j < cnt; j++) {
+            int el, vl;
+            const char *v;
+            if (pubsub_channel_element(s->rbuf + off, s->rbuf_len - off, &v, &vl, &el) < 0) {
+                error = BAD;
+                goto done;
             }
             off += el;
-        }
-    }
-
-    /* Deduplicate O(n²): mark duplicates */
-    int keep[4096];
-    int nkeep = 0, data_bytes = 0;
-    for (int i = 0; i < ntotal; i++) {
-        int dup = 0;
-        for (int j = 0; j < i; j++) {
-            if (keep[j] && lens[i] == lens[j] && memcmp(ptrs[i], ptrs[j], (size_t)lens[i]) == 0) {
-                dup = 1;
-                break;
+            if (total <= INLINE_CHANNELS) {
+                int duplicate = 0;
+                for (size_t k = 0; k < used; k++) {
+                    if (channels[k].len == vl && memcmp(channels[k].value, v, (size_t)vl) == 0) {
+                        duplicate = 1;
+                        break;
+                    }
+                }
+                if (duplicate) continue;
             }
+            channels[used] = (PubsubChannel){.value = v, .len = vl};
+            used++;
         }
-        keep[i] = !dup;
-        if (!dup) {
-            nkeep++;
-            data_bytes += 1 + 20 + 2 + lens[i] + 2;
-        } /* $len\r\ndata\r\n */
+        if (off != s->rbuf_len) {
+            error = BAD;
+            goto done;
+        }
     }
 
-    char hdr[32];
-    int hdr_len = snprintf(hdr, sizeof(hdr), "*%d\r\n", nkeep);
-    char *out = malloc((size_t)(hdr_len + data_bytes + 1));
-    if (!out) return NULL;
-    int off = 0;
-    memcpy(out, hdr, (size_t)hdr_len);
-    off += hdr_len;
-    for (int i = 0; i < ntotal; i++) {
-        if (!keep[i]) continue;
-        char elem_hdr[32];
-        int ehlen = snprintf(elem_hdr, sizeof(elem_hdr), "$%d\r\n", lens[i]);
-        memcpy(out + off, elem_hdr, (size_t)ehlen);
-        off += ehlen;
-        memcpy(out + off, ptrs[i], (size_t)lens[i]);
-        off += lens[i];
-        out[off++] = '\r';
-        out[off++] = '\n';
+    if (total > INLINE_CHANNELS) {
+        qsort(channels, used, sizeof(*channels), pubsub_channel_name_cmp);
+        for (size_t i = 0; i < used; i++) {
+            if (unique && channels[unique - 1].len == channels[i].len &&
+                memcmp(channels[unique - 1].value, channels[i].value, (size_t)channels[i].len) == 0)
+                continue;
+            channels[unique++] = channels[i];
+        }
+    } else {
+        unique = used;
     }
-    *out_len = off;
+
+    for (size_t i = 0; i < unique; i++) {
+        char elem_hdr[32];
+        int ehlen = snprintf(elem_hdr, sizeof(elem_hdr), "$%d\r\n", channels[i].len);
+        size_t add = (size_t)ehlen + (size_t)channels[i].len + 2;
+        if (add > (size_t)INT_MAX - data_bytes) {
+            error = BIG;
+            goto done;
+        }
+        data_bytes += add;
+    }
+    char hdr[32];
+    int hdr_len = snprintf(hdr, sizeof(hdr), "*%zu\r\n", unique);
+    if ((size_t)hdr_len > (size_t)INT_MAX - data_bytes) {
+        error = BIG;
+        goto done;
+    }
+    char *out = malloc((size_t)hdr_len + data_bytes);
+    if (!out) goto done;
+    size_t written = 0;
+    memcpy(out, hdr, (size_t)hdr_len);
+    written += (size_t)hdr_len;
+    for (size_t i = 0; i < unique; i++) {
+        char elem_hdr[32];
+        int ehlen = snprintf(elem_hdr, sizeof(elem_hdr), "$%d\r\n", channels[i].len);
+        memcpy(out + written, elem_hdr, (size_t)ehlen);
+        written += (size_t)ehlen;
+        memcpy(out + written, channels[i].value, (size_t)channels[i].len);
+        written += (size_t)channels[i].len;
+        out[written++] = '\r';
+        out[written++] = '\n';
+    }
+    *out_len = (int)written;
+    if (channels != inline_channels) free(channels);
     return out;
+
+done:
+    if (channels != inline_channels) free(channels);
+    if (!error) return NULL;
+    char *result = strdup(error);
+    if (result) *out_len = (int)strlen(error);
+    return result;
 }
 
 /* Aggregate PUBSUB NUMSUB responses across all nodes. Every
