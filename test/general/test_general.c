@@ -1,6 +1,7 @@
 #include "test_common.h"
 #include <time.h>
 #include <limits.h>
+#include <sys/time.h>
 
 typedef struct {
     int ok;
@@ -200,6 +201,74 @@ static int send_read_to_eof(const char *host, int port, const char *raw, char *o
     }
     close(fd);
     return -1;
+}
+
+/* Force local errors to accumulate behind a full client receive window.
+ * The reply to the final PING must follow every complete error frame. */
+static int local_errors_survive_backpressure(const char *host, int port) {
+    static const char cmd[] = "*1\r\n$6\r\nBOGUSX\r\n";
+    static const char err[] = "-ERR unsupport command\r\n";
+    static const char ping[] = "*1\r\n$4\r\nPING\r\n";
+    static const char pong[] = "+PONG\r\n";
+    enum { NCMDS = 250000, BATCH = 1000 };
+    char batch[BATCH * (sizeof(cmd) - 1)];
+    char buf[65536];
+    int fd = proxy_connect(host, port);
+    if (fd < 0) return 0;
+    int rcvbuf = 65536;
+    struct timeval timeout = {.tv_sec = 30};
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    for (int i = 0; i < BATCH; i++) memcpy(batch + i * (sizeof(cmd) - 1), cmd, sizeof(cmd) - 1);
+    int ok = 1;
+    for (int i = 0; ok && i < NCMDS / BATCH; i++) {
+        size_t sent = 0;
+        while (sent < sizeof(batch)) {
+            ssize_t n = write(fd, batch + sent, sizeof(batch) - sent);
+            if (n <= 0) {
+                ok = 0;
+                break;
+            }
+            sent += (size_t)n;
+        }
+    }
+    if (ok) {
+        size_t sent = 0;
+        while (sent < sizeof(ping) - 1) {
+            ssize_t n = write(fd, ping + sent, sizeof(ping) - 1 - sent);
+            if (n <= 0) {
+                ok = 0;
+                break;
+            }
+            sent += (size_t)n;
+        }
+    }
+    if (ok) sleep(1);
+    size_t got = 0, errors_len = (size_t)NCMDS * (sizeof(err) - 1);
+    size_t expected_len = errors_len + sizeof(pong) - 1;
+    while (ok && got < expected_len) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) {
+            ok = 0;
+            break;
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            size_t pos = got + (size_t)i;
+            if (pos >= expected_len) {
+                ok = 0;
+                break;
+            }
+            char expected = pos < errors_len ? err[pos % (sizeof(err) - 1)] : pong[pos - errors_len];
+            if (buf[i] != expected) {
+                ok = 0;
+                break;
+            }
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    return ok && got == expected_len;
 }
 
 void run_general_tests(const char *host, int port, int *pass, int *fail) {
@@ -2037,6 +2106,9 @@ void run_general_tests(const char *host, int port, int *pass, int *fail) {
         CHECK(!strcmp(r, "+PONG"), "QUIT: other clients keep working", pass, fail);
         proxy_cmd(fd, r, sizeof(r), 2, "DEL", "tc:gn:quit1");
     }
+
+    CHECK(local_errors_survive_backpressure(host, port), "Local errors: all replies survive client backpressure", pass,
+          fail);
 
     for (int i = 0; i < _ntr; i++) printf("  [%s] %s\n", _tr[i].ok ? "PASS" : "FAIL", _tr[i].label);
 

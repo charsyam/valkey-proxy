@@ -1,6 +1,8 @@
 #include "proxy.h"
+#include <limits.h>
 
 /* ── client helpers ─────────────────────────────────────────────────── */
+#define CLIENT_OBUF_PAUSE_BYTES (4 * 1024 * 1024)
 /* Every out-of-memory failure of a client command ends in one of the error
  * replies below with this exact message, so it is logged here instead of at
  * each of the many allocation sites. */
@@ -10,8 +12,9 @@ static void log_if_oom(const ClientConn *client, const char *msg) {
               (unsigned long long)client->id, client->cmdlog.active ? client->cmdlog.name : "?");
 }
 
-/* Stores data[0..len) at the end of obuf. -1 out of memory. */
+/* Stores data[0..len) at the end of obuf. -1 on allocation or size failure. */
 static int client_obuf_put(ClientConn *client, const char *data, int len) {
+    if (len < 0 || (size_t)client->obuf_len + (size_t)len > INT_MAX - 4096) return -1;
     if (client->obuf_cap < client->obuf_len + len) {
         int nc = client->obuf_len + len + 4096;
         char *tmp = realloc(client->obuf, (size_t)nc);
@@ -30,39 +33,56 @@ int client_obuf_append(Worker *w, ClientConn *client, const char *data, int len)
     return 0;
 }
 
-void client_send_raw(ClientConn *client, const char *reply, int len) {
+/* The caller may still use client after sending a reply. Close it at the
+ * worker's next safe point rather than freeing it inside client_send_raw(). */
+static void client_output_fail(Worker *w, ClientConn *client) {
+    if (client->output_failed) return;
+    client->output_failed = 1;
+    client_queue_buffered_input(w, client);
+}
+
+void client_send_raw(Worker *w, ClientConn *client, const char *reply, int len) {
+    if (client->output_failed) return;
     /* Replies to earlier multiplexed commands still owed: get in line. */
     if (client_mux_busy(client)) {
-        mux_queue_error(client, reply, len);
+        if (mux_queue_error(client, reply, len) < 0) client_output_fail(w, client);
         return;
     }
     cmdlog_on_write(client, reply, len);
-    /* Subscription output still unsent: go behind it, never inside one of
-     * its frames. obuf is already watched for writing. */
+    /* Earlier local or subscription output is still unsent: keep its order.
+     * obuf is already watched for writing. */
     if (client->obuf_len > 0) {
-        (void)client_obuf_put(client, reply, len);
+        if (client_obuf_put(client, reply, len) < 0) client_output_fail(w, client);
         return;
     }
-    ssize_t wr = write(client->fd, reply, (size_t)len);
-    (void)wr;
+    ssize_t wr;
+    do {
+        wr = write(client->fd, reply, (size_t)len);
+    } while (wr < 0 && errno == EINTR);
+    if (wr < 0 && errno != EAGAIN) {
+        client_output_fail(w, client);
+        return;
+    }
+    int written = wr > 0 ? (int)wr : 0;
+    if (written < len && client_obuf_append(w, client, reply + written, len - written) < 0)
+        client_output_fail(w, client);
 }
 
 void client_send_error(Worker *w, ClientConn *client, const char *msg) {
-    (void)w;
     log_if_oom(client, msg);
     char buf[256];
     int n = snprintf(buf, sizeof(buf), "-ERR %s\r\n", msg);
     if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
-    client_send_raw(client, buf, n);
+    client_send_raw(w, client, buf, n);
 }
 
-void client_send_crossslot(ClientConn *client) {
+void client_send_crossslot(Worker *w, ClientConn *client) {
     const char *err = "-CROSSSLOT Keys in request don't hash to the same slot\r\n";
-    client_send_raw(client, err, (int)strlen(err));
+    client_send_raw(w, client, err, (int)strlen(err));
 }
 
 void client_reject_cmd(Worker *w, ClientConn *client, const char *reply, int len) {
-    client_send_raw(client, reply, len);
+    client_send_raw(w, client, reply, len);
     /* Only a command read through hbuf can still have unread bytes: one in
      * pbuf (using_pbuf) was buffered whole. */
     long long rest = client->using_pbuf ? 0 : (long long)client->total_cmd_len - client->hbuf_len;
@@ -149,6 +169,7 @@ int client_unread(ClientConn *client, const char *data, int len) {
  * is told apart by fanout_ctx instead; likewise a subscribed client waiting
  * on its fences (see pubsub.c). */
 static int client_wants_input(ClientConn *client) {
+    if (client->output_failed) return 0;
     if (client->fanout_ctx) return 0;
     if (client->sub_fences_pending) return 0;
     /* Waiting for earlier multiplexed replies (see mux.c). */
@@ -190,7 +211,10 @@ void client_run_buffered_input(Worker *w) {
     for (int budget = w->input_ready_len; budget > 0 && w->input_ready_len > 0; budget--) {
         ClientConn *client = w->input_ready[--w->input_ready_len];
         client->input_queued = 0;
-        if (client_has_buffered_input(client)) handle_client_readable(w, client);
+        if (client->output_failed)
+            close_client(w, client);
+        else if (client_has_buffered_input(client))
+            handle_client_readable(w, client);
     }
 }
 
@@ -712,6 +736,10 @@ static void client_write_wbuf(Worker *w, ClientConn *client);
 
 void handle_client_writable(Worker *w, ClientConn *client) {
     int fd = client->fd;
+    if (client->output_failed) {
+        close_client(w, client);
+        return;
+    }
     /* Subscription output goes first: it holds nothing owed for a later
      * command than wbuf's (see pubsub_hold_before_cmd()). */
     if (client->obuf_len > 0 && client->wbuf_off == 0 && client_obuf_flush(w, client) <= 0) return;
@@ -728,7 +756,12 @@ void handle_client_writable(Worker *w, ClientConn *client) {
     }
     /* What's left of obuf after a batch yielded to wbuf: re-arming makes
      * edge-triggered epoll report the socket writable again. */
-    if (w->client_map[fd] == client && client->obuf_len > 0) fd_watch(w, fd, EL_WRITABLE);
+    if (w->client_map[fd] != client) return;
+    if (client->obuf_len > 0) fd_watch(w, fd, EL_WRITABLE);
+    if (client->obuf_throttled && client->obuf_len == 0) {
+        client->obuf_throttled = 0;
+        if (client_wants_input(client)) fd_watch(w, fd, EL_READABLE);
+    }
 }
 
 static void client_write_wbuf(Worker *w, ClientConn *client) {
@@ -932,6 +965,11 @@ static void client_process_input(Worker *w, ClientConn *client);
 
 void handle_client_readable(Worker *w, ClientConn *client) {
     int fd = client->fd;
+    if (client->output_failed) {
+        close_client(w, client);
+        return;
+    }
+    if (client->obuf_throttled) return;
     /* Commands that complete synchronously (local replies, errors) leave the
      * client reading again right away -- keep going while the next pipelined
      * command is already buffered. Each round consumes queued input, so this
@@ -939,6 +977,15 @@ void handle_client_readable(Worker *w, ClientConn *client) {
     do {
         client_process_input(w, client);
         if (w->client_map[fd] != client) return; /* closed */
+        if (client->output_failed) {
+            close_client(w, client);
+            return;
+        }
+        if (client->obuf_len >= CLIENT_OBUF_PAUSE_BYTES) {
+            client->obuf_throttled = 1;
+            fd_unwatch(w, fd, EL_READABLE);
+            return;
+        }
         /* A multiplexed command leaves the client reading right away too,
          * and the socket may not have been drained yet: edge-triggered epoll
          * won't report what's left, so keep reading until EAGAIN. */

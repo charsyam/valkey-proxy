@@ -464,9 +464,9 @@ Req *mux_req_new(ClientConn *client) {
 
 /* A reply-less error for a client with replies still owed: queued in order
  * rather than written straight to the socket. */
-void mux_queue_error(ClientConn *client, const char *line, int len) {
+int mux_queue_error(ClientConn *client, const char *line, int len) {
     Req *req = mux_req_new(client);
-    if (!req) return;
+    if (!req) return -1;
     cmdlog_finish(&req->cmdlog, client, line, len);
     req->reply = malloc((size_t)len);
     if (req->reply) {
@@ -474,6 +474,7 @@ void mux_queue_error(ClientConn *client, const char *line, int len) {
         req->reply_len = len;
     }
     req->done = 1;
+    return 0;
 }
 
 static int client_wbuf_append(ClientConn *cl, const char *buf, int len) {

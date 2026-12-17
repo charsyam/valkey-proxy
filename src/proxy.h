@@ -335,6 +335,10 @@ struct ClientConn {
     /* 1 = input paused at max-pipeline-inflight or with too much reply
      * output queued; resumed once the backlog drains. */
     int mux_throttled;
+    /* Local/subscription replies reached the output high-water mark. */
+    int obuf_throttled;
+    /* A local reply could not be completed; close at the next safe point. */
+    int output_failed;
     /* 1 = the last read() of the socket hit EAGAIN, so nothing more is
      * waiting there until the next readable event. */
     int read_eagain;
@@ -351,8 +355,8 @@ struct ClientConn {
     uint64_t wait_since_us; /* mono_us() when last parked in a wait_queue */
     char *wbuf;
     int wbuf_len, wbuf_off, wbuf_cap;
-    /* Everything the subscription path sends (see pubsub.c): sub_conn
-     * traffic, pushed messages included, and its local replies. Kept apart
+    /* Local replies and everything the subscription path sends (see pubsub.c):
+     * sub_conn traffic, pushed messages included. Kept apart
      * from wbuf, which holds only the replies of other commands, so a RESP3
      * subscriber's message can arrive while such a command is in flight.
      * Written out before wbuf, except that a part-written wbuf is finished
@@ -872,7 +876,7 @@ int client_can_mux(const ClientConn *client, const char *cmd, int total_cmd_len)
 int mux_client_output_full(const ClientConn *client);
 Req *mux_req_new(ClientConn *client);
 void mux_req_complete(Worker *w, Req *req, const char *buf, int len);
-void mux_queue_error(ClientConn *client, const char *line, int len);
+int mux_queue_error(ClientConn *client, const char *line, int len);
 void mux_input_done(Worker *w, ClientConn *client);
 int mux_send_cmd(Worker *w, ClientConn *client, int node_idx, int slot, const char *buf, int len);
 int mux_send_sub(Worker *w, FanoutSub *sub, int db, const char *buf, int len);
@@ -943,12 +947,12 @@ int cmd_resp3_pair_transform(const char *cmd);
 
 /* ── client helpers ─────────────────────────────────────────────────── */
 void client_send_error(Worker *w, ClientConn *client, const char *msg);
-void client_send_crossslot(ClientConn *client);
+void client_send_crossslot(Worker *w, ClientConn *client);
 /* Writes reply[0..len) to client as-is (queued behind earlier multiplexed
  * replies if any are still owed). */
-void client_send_raw(ClientConn *client, const char *reply, int len);
-/* Appends data[0..len) to the client's subscription output (obuf, see
- * ClientConn) and arms it for writing. Returns -1 out of memory. */
+void client_send_raw(Worker *w, ClientConn *client, const char *reply, int len);
+/* Appends data[0..len) to the client's ordered output (obuf, see ClientConn)
+ * and arms it for writing. Returns -1 on allocation or size failure. */
 int client_obuf_append(Worker *w, ClientConn *client, const char *data, int len);
 /* Answers the current command with reply[0..len) without running it: skips
  * whatever of its body is still unread so the next command parses cleanly,
