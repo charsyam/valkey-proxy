@@ -1,7 +1,18 @@
 #include "proxy.h"
 #include <stdarg.h>
+#include <limits.h>
 
 /* ── RESP parsing ───────────────────────────────────────────────────── */
+
+/* A RESP count/length field, or -2 when it doesn't fit in an int: atoi()
+ * would silently wrap "4294967297" to 1 while the backend reads the real
+ * number, and the two would disagree on where the command ends. */
+static long long resp_parse_count(const char *p) {
+    errno = 0;
+    long long v = strtoll(p, NULL, 10);
+    if (errno || v > INT_MAX || v < -1) return -2;
+    return v;
+}
 
 /*
  * Parse a RESP command header from buf[0..len-1].
@@ -21,8 +32,9 @@ int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, cons
     if (len < 4 || buf[0] != '*') return (buf[0] != '*') ? -1 : 0;
     const char *eol = memchr(buf + 1, '\n', len - 1);
     if (!eol) return 0;
-    int argc = atoi(buf + 1);
-    if (argc <= 0) return -1;
+    long long argc_ll = resp_parse_count(buf + 1);
+    if (argc_ll <= 0) return -1;
+    int argc = (int)argc_ll;
     *argc_out = argc;
     int off = (int)(eol - buf) + 1;
     long long total = off;
@@ -33,10 +45,14 @@ int resp_parse_header(const char *buf, int len, char *cmd, int *cmdlen_out, cons
         const char *p2 = buf + off + 1;
         const char *eol2 = memchr(p2, '\n', len - off - 1);
         if (!eol2) return 0;
-        int arglen = atoi(p2);
-        if (arglen < 0) return -1;
+        long long arglen_ll = resp_parse_count(p2);
+        if (arglen_ll < 0) return -1;
+        int arglen = (int)arglen_ll;
         int hdr_end = (int)(eol2 - buf) + 1;
-        total += (hdr_end - off) + arglen + 2;
+        total += (hdr_end - off) + arglen_ll + 2;
+        /* The byte count is handed out as an int: a declared size past
+         * INT_MAX would wrap to a bogus (even small, positive) length. */
+        if (total > INT_MAX) return -1;
 
         if (i == 0) {
             if (hdr_end + arglen + 2 > len) return 0;
