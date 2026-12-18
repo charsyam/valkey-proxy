@@ -1157,8 +1157,13 @@ static void client_process_input(Worker *w, ClientConn *client) {
     /* A multiplexed single-key command is likewise sent whole from hbuf
      * (client_can_mux() made sure it fits), and so is every command bound
      * for a subscription connection (handle_pubsub_cmd()). */
+    /* Every no-slot command is answered or forwarded straight from hbuf with
+     * total_cmd_len as its length (PING/ECHO reply with an argument, SCRIPT,
+     * FUNCTION, ... fan the bytes out), so it must be all there: reading
+     * total_cmd_len bytes of a partial hbuf runs past what was received, and
+     * past hbuf itself once the command is bigger than HDR_BUF_SIZE. */
     int need_whole = !strcmp(cmd, "HELLO") || !strcmp(cmd, "PROXY") || !strcmp(cmd, "INFO") || !strcmp(cmd, "CLIENT") ||
-                     !strcmp(cmd, "CLUSTER") || !strcmp(cmd, "CONFIG") ||
+                     !strcmp(cmd, "CLUSTER") || !strcmp(cmd, "CONFIG") || cls == CMD_CLASS_NO_SLOT ||
                      (client->mux_cmd && cls == CMD_CLASS_SINGLE_KEY) ||
                      (!strcmp(cmd, "ACL") && keylen == 3 && !strncasecmp(key, "CAT", 3)) || cls == CMD_CLASS_PUBSUB;
     if (need_whole && client->hbuf_len < total_cmd_len) {
